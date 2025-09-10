@@ -1,34 +1,76 @@
-use std::env;
+use anyhow::{bail, Context, Result};
+use clap::Parser;
 use std::io;
 use std::process;
+use tracing::{info, instrument, Level};
+use tracing_subscriber;
 
-fn match_pattern(input_line: &str, pattern: &str) -> bool {
-    if pattern.chars().count() == 1 {
-        return input_line.contains(pattern);
+/// A grep-like command tool to search for patterns in input.
+#[derive(Parser, Debug)]
+#[command(author, version, about, long_about = None)]
+struct Cli {
+    /// The pattern to search for
+    #[arg(short = 'E', long = "pattern", help = "The pattern to search for")]
+    pattern: String,
+}
+
+/// Matches a pattern against a single line of input.
+///
+/// This function supports:
+/// - Single literal characters (e.g., "a")
+/// - The digit character class "\\d" (matches any digit)
+#[instrument]
+fn match_pattern(input_line: &str, pattern: &str) -> Result<bool> {
+    info!("Attempting to match pattern");
+    if pattern == "\\d" {
+        // The `any` iterator method efficiently checks if any character meets the condition.
+        // `char::is_ascii_digit` is a straightforward way to check for '0'-'9'.
+        info!("Pattern is '\\d', checking for any digit.");
+        let found_match = input_line.chars().any(|c| c.is_ascii_digit());
+        Ok(found_match)
+    } else if pattern.chars().count() == 1 {
+        info!("Pattern is a single character, checking for containment.");
+        Ok(input_line.contains(pattern))
     } else {
-        panic!("Unhandled pattern: {}", pattern)
+        // Updated the error message to reflect the currently supported patterns.
+        bail!(
+            "Unhandled pattern: '{}'. Only single characters and '\\d' are supported.",
+            pattern
+        )
     }
 }
 
-// Usage: echo <input_text> | your_program.sh -E <pattern>
-fn main() {
-    // You can use print statements as follows for debugging, they'll be visible when running tests.
-    eprintln!("Logs from your program will appear here!");
+/// Main entry point for the command-line tool.
+///
+/// Initializes logging, parses command-line arguments, reads from stdin,
+/// and attempts to match the provided pattern. The program exits with status 0
+/// on a successful match and 1 otherwise.
+fn main() -> Result<()> {
+    // Initialize the tracing subscriber for structured logging.
+    tracing_subscriber::fmt()
+        .with_max_level(Level::INFO)
+        .with_writer(io::stderr)
+        .init();
 
-    if env::args().nth(1).unwrap() != "-E" {
-        println!("Expected first argument to be '-E'");
-        process::exit(1);
-    }
+    // Parse command-line arguments using clap.
+    let args = Cli::parse();
+    info!(pattern = %args.pattern, "Parsed command-line arguments");
 
-    let pattern = env::args().nth(2).unwrap();
     let mut input_line = String::new();
 
-    io::stdin().read_line(&mut input_line).unwrap();
+    // Read a line from standard input.
+    io::stdin()
+        .read_line(&mut input_line)
+        .context("Failed to read line from standard input")?;
 
-    // Uncomment this block to pass the first stage
-    if match_pattern(&input_line, &pattern) {
-        process::exit(0)
+    info!(input = %input_line.trim(), "Read line from stdin");
+
+    // Call the matching logic and handle the result.
+    if match_pattern(&input_line, &args.pattern)? {
+        info!("Pattern matched successfully.");
+        process::exit(0);
     } else {
-        process::exit(1)
+        info!("Pattern did not match.");
+        process::exit(1);
     }
 }
