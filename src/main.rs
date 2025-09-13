@@ -1,316 +1,431 @@
-use anyhow::{bail, Context, Result};
+// src/main.rs
+use anyhow::{Context, Result};
 use clap::Parser;
-use std::fs::File;
-use std::io::{self, BufRead};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
-use std::process;
-use tracing::{info, instrument, Level};
-use tracing_subscriber;
-use walkdir::WalkDir;
 
-/// A grep-like command tool to search for patterns in input.
-#[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
-struct Cli {
+/// A custom implementation of a grep-like tool with a basic regex engine.
+///
+/// This implementation intentionally avoids using external regex crates
+/// to fulfill the requirement of implementing pattern matching from scratch.
+#[derive(Parser)]
+#[command(name = "rust-grep")]
+#[command(about = "A grep-like tool with a custom regex engine")]
+struct Args {
     /// The pattern to search for
-    #[arg(short = 'E', long = "pattern")]
+    #[arg(short = 'E', required = true)]
     pattern: String,
 
-    /// The directory to search in. Reads from stdin if not provided.
-    path: Option<PathBuf>,
-
-    /// Enable recursive search through the specified directory.
-    #[arg(short, long)]
+    /// Recursively search directories
+    #[arg(short = 'r', long = "recursive")]
     recursive: bool,
+
+    /// Paths to files or directories to search
+    paths: Vec<PathBuf>,
 }
 
-/// Holds the state of a match attempt, including captured groups.
-#[derive(Clone, Default)]
-struct MatchState<'a> {
-    /// Stores captured substrings. Index 0 is unused, captures start at 1.
-    captures: Vec<Option<&'a str>>,
-    /// Counter to assign capture group numbers.
-    group_counter: usize,
+// Define character sets as constants
+const DIGITS: &str = "0123456789";
+const WORD_CHARS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+
+type Captures = Vec<Option<String>>;
+type MatchResult = HashSet<(String, Captures)>;
+
+/// A simple regex engine that supports a subset of regex features.
+#[derive(Debug)]
+struct RegexEngine {
+    pattern: String,
+    num_groups: usize,
+    group_map: HashMap<usize, usize>,
 }
 
-/// The core matching engine. Tries to match `pattern` at the start of `text`.
-/// It is stateful and tracks captures.
-/// Returns `Some(len)` if a match is found, where `len` is the number of bytes
-/// of `text` that were consumed. Returns `None` if no match.
-fn match_pattern_at_start<'a>(pattern: &str, text: &'a str, state: &mut MatchState<'a>) -> Option<usize> {
-    if pattern.is_empty() { return Some(0); }
-    if pattern == "$" { return if text.is_empty() { Some(0) } else { None }; }
-
-    let (unit_len, rest_of_pattern) = get_first_unit_len(pattern)?;
-    let unit_pattern = &pattern[..unit_len];
-    let quantifier = rest_of_pattern.chars().next();
-
-    if quantifier == Some('?') {
-        let pattern_after_quantifier = &rest_of_pattern[1..];
-        // Path A (greedy): Try to match the unit once, then match the rest.
-        let mut state_clone = state.clone();
-        if let Some(consumed_unit) = match_unit(unit_pattern, text, &mut state_clone) {
-            if let Some(consumed_rest) = match_pattern_at_start(pattern_after_quantifier, &text[consumed_unit..], &mut state_clone) {
-                *state = state_clone;
-                return Some(consumed_unit + consumed_rest);
-            }
-        }
-        // Path B (backtrack): Skip the optional unit and match the rest.
-        return match_pattern_at_start(pattern_after_quantifier, text, state);
-    }
-    
-    if quantifier == Some('+') {
-        let pattern_after_quantifier = &rest_of_pattern[1..];
-        // Must match the unit at least once.
-        let mut state_clone = state.clone();
-        if let Some(consumed_one) = match_unit(unit_pattern, text, &mut state_clone) {
-            let text_after_one = &text[consumed_one..];
-            // Path A (greedy): Try to match the whole `unit+...` pattern again.
-            if let Some(consumed_more) = match_pattern_at_start(pattern, text_after_one, &mut state_clone) {
-                *state = state_clone;
-                return Some(consumed_one + consumed_more);
-            }
-            // Path B (backtrack): The `+` is satisfied, match the rest of the pattern.
-            if let Some(consumed_rest) = match_pattern_at_start(pattern_after_quantifier, text_after_one, &mut state_clone) {
-                *state = state_clone;
-                return Some(consumed_one + consumed_rest);
-            }
-        }
-        return None;
-    }
-
-    // No quantifier: Match one unit, then match the rest of the pattern.
-    if let Some(consumed_unit) = match_unit(unit_pattern, text, state) {
-        if let Some(consumed_rest) = match_pattern_at_start(rest_of_pattern, &text[consumed_unit..], state) {
-            return Some(consumed_unit + consumed_rest);
+impl RegexEngine {
+    /// Creates a new regex engine with the given pattern
+    fn new(pattern: String) -> Self {
+        let (num_groups, group_map) = Self::preprocess_pattern(&pattern);
+        Self {
+            pattern,
+            num_groups,
+            group_map,
         }
     }
 
-    None
-}
+    /// Scans the pattern to count capturing groups and map their start indices
+    fn preprocess_pattern(pattern: &str) -> (usize, HashMap<usize, usize>) {
+        let mut group_map = HashMap::new();
+        let mut group_counter = 1;
+        let mut i = 0;
+        let chars: Vec<char> = pattern.chars().collect();
 
-/// Matches a single logical unit of a pattern (e.g., `\d`, `[abc]`, `(a|b)`, `\1`).
-/// Returns `Some(consumed_len)` on success.
-fn match_unit<'a>(pattern: &str, text: &'a str, state: &mut MatchState<'a>) -> Option<usize> {
-    // Handle Capture Groups
-    if pattern.starts_with('(') {
-        let group_index = state.group_counter;
-        state.group_counter += 1;
-        if state.captures.len() <= group_index {
-            state.captures.resize(group_index + 1, None);
-        }
-        
-        let inner = &pattern[1..pattern.len() - 1];
-        let alternatives = split_top_level(inner, '|');
-        for alt in alternatives {
-            if let Some(consumed) = match_pattern_at_start(alt, text, state) {
-                // On successful match, store the captured text.
-                state.captures[group_index] = Some(&text[..consumed]);
-                return Some(consumed);
+        while i < chars.len() {
+            if chars[i] == '(' {
+                group_map.insert(i, group_counter);
+                group_counter += 1;
+            } else if chars[i] == '[' {
+                // Skip character sets to avoid misinterpreting brackets
+                if let Some(end_pos) = pattern[i..].find(']') {
+                    i += end_pos;
+                }
             }
+            i += 1;
         }
-        return None;
+
+        (group_counter - 1, group_map)
     }
 
-    if text.is_empty() { return None; }
-    let text_char = text.chars().next().unwrap();
+    /// Finds the matching closing parenthesis for an opening parenthesis
+    fn find_matching_paren(s: &str, start_index: usize) -> Option<usize> {
+        let chars: Vec<char> = s.chars().collect();
+        if start_index >= chars.len() || chars[start_index] != '(' {
+            return None;
+        }
 
-    let matches = match pattern.chars().next().unwrap() {
-        '.' => Some(text_char.len_utf8()),
-        '\\' => {
-            let escaped = pattern.chars().nth(1).unwrap_or('\0');
-            if let Some(digit) = escaped.to_digit(10) { // Backreference \1, \2 etc.
-                let capture_index = digit as usize;
-                if let Some(Some(captured_text)) = state.captures.get(capture_index) {
-                    if text.starts_with(captured_text) {
-                        return Some(captured_text.len());
+        let mut depth = 1;
+        for i in (start_index + 1)..chars.len() {
+            match chars[i] {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
                     }
                 }
-                return None;
+                _ => {}
             }
-            // Character classes
-            if (escaped == 'd' && text_char.is_ascii_digit()) ||
-               (escaped == 'w' && (text_char.is_alphanumeric() || text_char == '_')) {
-                Some(text_char.len_utf8())
-            } else { None }
         }
-        '[' => {
-            let inner = &pattern[1..pattern.len() - 1];
-            let matched = if let Some(negated) = inner.strip_prefix('^') {
-                !negated.contains(text_char)
-            } else {
-                inner.contains(text_char)
-            };
-            if matched { Some(text_char.len_utf8()) } else { None }
-        }
-        literal => if literal == text_char { Some(text_char.len_utf8()) } else { None },
-    };
-    matches
-}
-
-/// Parses the pattern and returns the byte length of the first logical unit and the rest of the pattern.
-fn get_first_unit_len(pattern: &str) -> Option<(usize, &str)> {
-    if pattern.is_empty() { return None; }
-    let first_char = pattern.chars().next().unwrap();
-    let len = match first_char {
-        '(' => find_closing_paren(pattern).map(|i| i + 1),
-        '\\' => {
-            if pattern.chars().nth(1).map_or(false, |c| c.is_ascii_digit()) {
-                Some(2) // Backreference like \1
-            } else {
-                Some(2) // Character class like \d
-            }
-        },
-        '[' => pattern.find(']').map(|i| i + 1),
-        _ => Some(first_char.len_utf8()),
-    };
-    len.map(|l| (l, &pattern[l..]))
-}
-
-/// Finds the index of the matching closing parenthesis.
-fn find_closing_paren(pattern: &str) -> Option<usize> {
-    let mut depth = 0;
-    for (i, c) in pattern.char_indices().skip(1) {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                if depth == 0 { return Some(i); }
-                depth -= 1;
-            }
-            _ => {}
-        }
+        None
     }
-    None
-}
 
-/// Splits a string by a delimiter, respecting parenthesis nesting.
-fn split_top_level<'a>(text: &'a str, delimiter: char) -> Vec<&'a str> {
-    let mut splits = Vec::new();
-    let mut depth = 0;
-    let mut last_split = 0;
-    for (i, c) in text.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            _ if c == delimiter && depth == 0 => {
-                splits.push(&text[last_split..i]);
-                last_split = i + c.len_utf8();
+    /// Splits a pattern by the top-level alternation operator '|'
+    fn split_alternation(pattern: &str) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut depth = 0;
+        let mut last_split = 0;
+        let chars: Vec<char> = pattern.chars().collect();
+
+        for (i, &ch) in chars.iter().enumerate() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                '|' if depth == 0 => {
+                    parts.push(chars[last_split..i].iter().collect());
+                    last_split = i + 1;
+                }
+                _ => {}
             }
-            _ => {}
         }
+        parts.push(chars[last_split..].iter().collect());
+        parts
     }
-    splits.push(&text[last_split..]);
-    splits
-}
 
-/// Public entry point for the matching logic.
-#[instrument(skip(input_line), fields(pattern = %pattern))]
-fn match_pattern(input_line: &str, pattern: &str) -> Result<bool> {
-    let trimmed_line = input_line.trim_end();
+    /// The core stateful matching engine
+    fn match_recursive(
+        &self,
+        pattern: &str,
+        text: &str,
+        captures: Captures,
+        pattern_offset: usize,
+    ) -> MatchResult {
+        if pattern.is_empty() {
+            let mut result = HashSet::new();
+            result.insert((text.to_string(), captures));
+            return result;
+        }
 
-    let (anchored_pat, must_consume_all) = if let Some(pat) = pattern.strip_prefix('^') {
-        if let Some(end_pat) = pat.strip_suffix('$') {
-            (end_pat, true)
+        // Handle alternation
+        let parts = Self::split_alternation(pattern);
+        if parts.len() > 1 {
+            let mut all_suffixes = HashSet::new();
+            let mut part_start = 0;
+            for part in &parts {
+                let suffixes = self.match_recursive(
+                    part,
+                    text,
+                    captures.clone(),
+                    pattern_offset + part_start,
+                );
+                all_suffixes.extend(suffixes);
+                part_start += part.len() + 1; // +1 for the '|'
+            }
+            return all_suffixes;
+        }
+
+        if pattern == "$" {
+            let mut result = HashSet::new();
+            if text.is_empty() {
+                result.insert((text.to_string(), captures));
+            }
+            return result;
+        }
+
+        // Tokenize the start of the pattern
+        let token_start_index = pattern_offset;
+        let token_len = if pattern.starts_with('(') {
+            if let Some(end_paren) = Self::find_matching_paren(pattern, 0) {
+                end_paren + 1
+            } else {
+                1
+            }
+        } else if pattern.starts_with('\\') && pattern.len() > 1 {
+            2
+        } else if pattern.starts_with('[') {
+            if let Some(end_pos) = pattern.find(']') {
+                end_pos + 1
+            } else {
+                1
+            }
         } else {
-            (pat, false)
+            1
+        };
+
+        let token = &pattern[..token_len];
+        let chars_after_token: Vec<char> = pattern[token_len..].chars().collect();
+
+        // Handle quantifiers
+        let (quantifier, rest_of_pattern, rest_offset) = if !chars_after_token.is_empty()
+            && (chars_after_token[0] == '?' || chars_after_token[0] == '+')
+        {
+            let q = chars_after_token[0];
+            let rest: String = chars_after_token[1..].iter().collect();
+            (Some(q), rest, pattern_offset + token_len + 1)
+        } else {
+            let rest: String = chars_after_token.iter().collect();
+            (None, rest, pattern_offset + token_len)
+        };
+
+        match quantifier {
+            Some('?') => {
+                let one_match = self.match_token(token, text, captures.clone(), token_start_index);
+                let mut one_match_results = HashSet::new();
+                for (s, c) in one_match {
+                    one_match_results.extend(self.match_recursive(&rest_of_pattern, &s, c, rest_offset));
+                }
+                let zero_match_results = self.match_recursive(&rest_of_pattern, text, captures, rest_offset);
+                one_match_results.extend(zero_match_results);
+                one_match_results
+            }
+            Some('+') => {
+                let mut results = HashSet::new();
+                let initial_matches = self.match_token(token, text, captures, token_start_index);
+                for (s, c) in initial_matches {
+                    // Match the rest of the pattern after one or more token matches
+                    results.extend(self.match_recursive(&rest_of_pattern, &s, c.clone(), rest_offset));
+                    // Continue matching the same token greedily
+                    results.extend(self.match_recursive(pattern, &s, c, pattern_offset));
+                }
+                results
+            }
+            _ => {
+                let mut results = HashSet::new();
+                for (s, c) in self.match_token(token, text, captures, token_start_index) {
+                    results.extend(self.match_recursive(&rest_of_pattern, &s, c, rest_offset));
+                }
+                results
+            }
+        }
+    }
+
+    /// Matches a single, non-quantified token
+    fn match_token(
+        &self,
+        token: &str,
+        text: &str,
+        captures: Captures,
+        token_start_index: usize,
+    ) -> MatchResult {
+        if token.starts_with('(') {
+            if let Some(&group_number) = self.group_map.get(&token_start_index) {
+                let inner_pattern = &token[1..token.len()-1];
+                // Recursively match the inner pattern
+                let inner_results = self.match_recursive(
+                    inner_pattern,
+                    text,
+                    captures.clone(),
+                    token_start_index + 1,
+                );
+                let mut final_results = HashSet::new();
+                for (suffix, intermediate_captures) in inner_results {
+                    let captured_string = &text[..text.len() - suffix.len()];
+                    let mut captures_list = intermediate_captures;
+                    if group_number < captures_list.len() {
+                        captures_list[group_number] = Some(captured_string.to_string());
+                    }
+                    final_results.insert((suffix, captures_list));
+                }
+                return final_results;
+            }
+        }
+
+        if token.starts_with('\\') && token.len() > 1 {
+            if let Some(group_char) = token.chars().nth(1) {
+                if group_char.is_ascii_digit() {
+                    let group_num = group_char.to_digit(10).unwrap() as usize;
+                    if group_num < captures.len() {
+                        if let Some(captured_text) = &captures[group_num] {
+                            if text.starts_with(captured_text) {
+                                let mut result = HashSet::new();
+                                result.insert((text[captured_text.len()..].to_string(), captures));
+                                return result;
+                            }
+                        }
+                    }
+                    return HashSet::new();
+                }
+            }
+        }
+
+        if text.is_empty() {
+            return HashSet::new();
+        }
+
+        let chars: Vec<char> = text.chars().collect();
+        let ch = chars[0];
+        let suffix: String = chars[1..].iter().collect();
+
+        let matches = match token {
+            r"\d" => DIGITS.contains(ch),
+            r"\w" => WORD_CHARS.contains(ch),
+            "." => true,
+            _ if token.starts_with("[^") && token.len() > 3 => {
+                let char_set = &token[2..token.len()-1];
+                !char_set.contains(ch)
+            }
+            _ if token.starts_with('[') && token.len() > 2 => {
+                let char_set = &token[1..token.len()-1];
+                char_set.contains(ch)
+            }
+            _ => token.chars().next() == Some(ch),
+        };
+
+        let mut result = HashSet::new();
+        if matches {
+            result.insert((suffix, captures));
+        }
+        result
+    }
+
+    /// Checks if the configured pattern matches the given line of text
+    fn is_match(&self, line: &str) -> bool {
+        let initial_captures = vec![None; self.num_groups + 1];
+
+        if self.pattern.starts_with('^') {
+            let results = self.match_recursive(&self.pattern[1..], line, initial_captures, 1);
+            return !results.is_empty();
+        }
+
+        // If not anchored, try to match at every position in the line
+        let chars: Vec<char> = line.chars().collect();
+        for i in 0..=chars.len() {
+            let suffix: String = chars[i..].iter().collect();
+            if !self.match_recursive(&self.pattern, &suffix, initial_captures.clone(), 0).is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Yields lines of text from files, directories, or stdin
+fn get_input_lines(args: &Args) -> Result<Vec<(String, String)>> {
+    let mut lines = Vec::new();
+
+    if args.recursive {
+        if args.paths.is_empty() {
+            anyhow::bail!("Error: -r/--recursive requires a directory path.");
+        }
+        let directory = &args.paths[0];
+        for entry in walkdir::WalkDir::new(directory)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+        {
+            match fs::File::open(entry.path()) {
+                Ok(file) => {
+                    let reader = BufReader::new(file);
+                    for line in reader.lines() {
+                        match line {
+                            Ok(content) => {
+                                lines.push((entry.path().display().to_string(), content));
+                            }
+                            Err(_) => continue, // Ignore lines that can't be read
+                        }
+                    }
+                }
+                Err(_) => continue, // Ignore files that can't be opened
+            }
+        }
+    } else if !args.paths.is_empty() {
+        for path in &args.paths {
+            if !path.exists() {
+                eprintln!("grep: {}: No such file or directory", path.display());
+                continue;
+            }
+            if path.is_dir() {
+                eprintln!("grep: {}: Is a directory", path.display());
+                continue;
+            }
+            match fs::File::open(path) {
+                Ok(file) => {
+                    let reader = BufReader::new(file);
+                    for line in reader.lines() {
+                        match line {
+                            Ok(content) => {
+                                lines.push((path.display().to_string(), content));
+                            }
+                            Err(e) => {
+                                eprintln!("grep: {}: {}", path.display(), e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("grep: {}: {}", path.display(), e);
+                }
+            }
         }
     } else {
-        (pattern, false)
-    };
-    
-    // For anchored patterns, we only try to match from the start.
-    if pattern.starts_with('^') {
-        let mut state = MatchState { captures: vec![None], group_counter: 1 };
-        if let Some(consumed) = match_pattern_at_start(anchored_pat, trimmed_line, &mut state) {
-            return Ok(!must_consume_all || consumed == trimmed_line.len());
-        }
-        return Ok(false);
-    }
-
-    // Unanchored search: try to match at every position.
-    let mut text_slice = trimmed_line;
-    loop {
-        let mut state = MatchState { captures: vec![None], group_counter: 1 };
-        if match_pattern_at_start(anchored_pat, text_slice, &mut state).is_some() {
-            return Ok(true);
-        }
-        if text_slice.is_empty() { break; }
-        let char_len = text_slice.chars().next().unwrap().len_utf8();
-        text_slice = &text_slice[char_len..];
-    }
-    
-    Ok(false)
-}
-
-/// Recursively searches for a pattern in all files within a given directory.
-#[instrument]
-fn run_recursive_search(path: &PathBuf, pattern: &str) -> Result<bool> {
-    info!(dir = %path.display(), "Starting recursive search");
-    if !path.is_dir() {
-        bail!("The path for recursive search must be a directory.");
-    }
-
-    let mut any_match_found = false;
-
-    for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
-        if entry.file_type().is_file() {
-            let file_path = entry.path();
-            let file = File::open(file_path)
-                .with_context(|| format!("Failed to open file: {}", file_path.display()))?;
-            let reader = io::BufReader::new(file);
-
-            for line_result in reader.lines() {
-                let line = line_result
-                    .with_context(|| format!("Failed to read line from {}", file_path.display()))?;
-
-                if match_pattern(&line, pattern)? {
-                    any_match_found = true;
-                    println!("{}:{}", file_path.display(), line);
+        // Read from standard input
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(content) => {
+                    lines.push(("<stdin>".to_string(), content));
+                }
+                Err(e) => {
+                    eprintln!("Error reading from stdin: {}", e);
+                    break;
                 }
             }
         }
     }
 
-    Ok(any_match_found)
+    Ok(lines)
 }
 
-/// Reads a single line from standard input and checks if it matches the pattern.
-#[instrument]
-fn run_stdin_search(pattern: &str) -> Result<bool> {
-    info!("Reading from standard input");
-    let mut input_line = String::new();
-    io::stdin()
-        .read_line(&mut input_line)
-        .context("Failed to read line from standard input")?;
-
-    info!(input = %input_line.trim(), "Read line from stdin");
-    match_pattern(&input_line, pattern)
-}
-
-/// Main entry point for the command-line tool.
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_max_level(Level::INFO)
-        .with_writer(io::stderr)
-        .init();
+    let args = Args::parse();
 
-    let args = Cli::parse();
-    info!(args = ?args, "Parsed command-line arguments");
+    let engine = RegexEngine::new(args.pattern.clone());
+    
+    let lines = get_input_lines(&args)
+        .with_context(|| "Failed to read input")?;
 
-    let match_found = if args.recursive {
-        let path = args
-            .path
-            .context("A directory path is required for recursive search")?;
-        run_recursive_search(&path, &args.pattern)?
-    } else {
-        run_stdin_search(&args.pattern)?
-    };
+    let mut found_any_match = false;
+    let print_prefix = args.paths.len() > 1 || args.recursive;
 
-    if match_found {
-        info!("Match found. Exiting with status 0.");
-        process::exit(0);
-    } else {
-        info!("No match found. Exiting with status 1.");
-        process::exit(1);
+    for (source, line_content) in lines {
+        if engine.is_match(&line_content) {
+            found_any_match = true;
+            if print_prefix && source != "<stdin>" {
+                println!("{}:{}", source, line_content);
+            } else {
+                println!("{}", line_content);
+            }
+        }
     }
+
+    std::process::exit(if found_any_match { 0 } else { 1 });
 }
