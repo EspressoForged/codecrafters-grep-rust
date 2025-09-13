@@ -24,60 +24,120 @@ struct Cli {
     recursive: bool,
 }
 
-/// Matches a pattern against a single line of input.
+/// Helper function to match a single character against a single pattern unit.
 ///
-/// This function supports:
-/// - Positive character groups, e.g., "[abc]"
-/// - Negative character groups, e.g., "[^abc]"
-/// - Alternation groups, e.g., "(cat|dog)"
-/// - The digit character class "\\d" (0-9)
-/// - The word character class "\\w" (a-z, A-Z, 0-9, and _)
-/// - A simple "ends with" pattern using ".*", e.g., ".*er"
-/// - Single literal characters, e.g., "a"
-#[instrument(skip(input_line), fields(pattern = %pattern))]
-fn match_pattern(input_line: &str, pattern: &str) -> Result<bool> {
-    if pattern.starts_with('[') && pattern.ends_with(']') {
-        info!("Pattern is a character group.");
-        // Extract the inner content of the brackets, e.g., "abc" or "^abc"
-        let inner = &pattern[1..pattern.len() - 1];
-
-        if let Some(negated_chars) = inner.strip_prefix('^') {
-            // Handle negative character group: [^abc]
-            // Matches if any character in the input is NOT in the specified set.
-            info!("Negative character group, matching any char NOT in '{}'", negated_chars);
-            Ok(input_line.chars().any(|c| !negated_chars.contains(c)))
-        } else {
-            // Handle positive character group: [abc]
-            // Matches if any character in the input IS in the specified set.
-            let positive_chars = inner;
-            info!("Positive character group, matching any char in '{}'", positive_chars);
-            Ok(input_line.chars().any(|c| positive_chars.contains(c)))
-        }
-    } else if pattern.starts_with('(') && pattern.ends_with(')') {
-        info!("Pattern is an alternation group, checking alternatives.");
-        let inner_pattern = &pattern[1..pattern.len() - 1];
-        let is_match = inner_pattern.split('|').any(|alt| input_line.contains(alt));
-        Ok(is_match)
-    } else if pattern == "\\d" {
-        info!("Pattern is '\\d', checking for any digit.");
-        Ok(input_line.chars().any(|c| c.is_ascii_digit()))
-    } else if pattern == "\\w" {
-        info!("Pattern is '\\w', checking for any word character.");
-        Ok(input_line.chars().any(|c| c.is_alphanumeric() || c == '_'))
-    } else if let Some(suffix) = pattern.strip_prefix(".*") {
-        info!("Pattern is '.*suffix', checking if line ends with suffix.");
-        Ok(input_line.trim_end().ends_with(suffix))
-    } else if pattern.chars().count() == 1 {
-        info!("Pattern is a single character, checking for containment.");
-        Ok(input_line.contains(pattern))
-    } else {
-        bail!(
-            "Unhandled pattern: '{}'.",
-            pattern
-        )
+/// Returns `true` if `text_char` matches the pattern unit.
+fn match_char_class(text_char: char, pattern_char: char) -> bool {
+    match pattern_char {
+        'd' => text_char.is_ascii_digit(),
+        'w' => text_char.is_alphanumeric() || text_char == '_',
+        _ => false, // Should not be reached for valid backslashed patterns
     }
 }
 
+/// The core recursive matching engine.
+///
+/// Tries to match the `pattern` at the beginning of the `text`.
+///
+/// - `pattern`: The regex pattern slice to match.
+/// - `text`: The text slice to match against.
+///
+/// Returns `true` if the pattern matches at the start of the text.
+fn match_recursive(pattern: &str, text: &str) -> bool {
+    // Base case: If the pattern is empty, we have successfully matched everything.
+    if pattern.is_empty() {
+        return true;
+    }
+
+    // Special case: End-of-string anchor '$'
+    if pattern == "$" {
+        return text.is_empty();
+    }
+    
+    // If text is empty but the pattern is not, we can't match.
+    if text.is_empty() {
+        return false;
+    }
+
+    // Peek at the first character of the text.
+    let text_char = text.chars().next().unwrap();
+    // Get the rest of the text for the recursive call.
+    let text_rest = &text[text_char.len_utf8()..];
+    
+    // --- Main Matching Logic ---
+    
+    // Handle backslashed character classes like \d and \w
+    if pattern.starts_with('\\') && pattern.len() > 1 {
+        let pattern_char = pattern.chars().nth(1).unwrap();
+        if match_char_class(text_char, pattern_char) {
+            // Matched a character class, recurse on the rest.
+            return match_recursive(&pattern[2..], text_rest);
+        }
+    }
+    // Handle positive and negative character groups like [abc] and [^abc]
+    else if pattern.starts_with('[') && pattern.contains(']') {
+        let closing_bracket_idx = pattern.find(']').unwrap();
+        let inner = &pattern[1..closing_bracket_idx];
+        let matched = if let Some(negated_chars) = inner.strip_prefix('^') {
+            !negated_chars.contains(text_char)
+        } else {
+            inner.contains(text_char)
+        };
+        
+        if matched {
+            // Matched the group, recurse on pattern after the ']'
+            return match_recursive(&pattern[closing_bracket_idx + 1..], text_rest);
+        }
+    }
+    // Handle literal characters
+    else {
+        let pattern_char = pattern.chars().next().unwrap();
+        if pattern_char == text_char {
+            // Matched a literal, recurse on the rest.
+            return match_recursive(&pattern[pattern_char.len_utf8()..], text_rest);
+        }
+    }
+
+    // If none of the above conditions led to a match.
+    false
+}
+
+/// Public entry point for the matching logic.
+///
+/// This function handles the high-level logic, such as start-of-line
+/// anchors and iterating through the input to find a match anywhere.
+#[instrument(skip(input_line), fields(pattern = %pattern))]
+fn match_pattern(input_line: &str, pattern: &str) -> Result<bool> {
+    // Trim potential trailing newline character from stdin.
+    let trimmed_line = input_line.trim_end();
+    
+    // Handle the start-of-string anchor '^'
+    if let Some(pat) = pattern.strip_prefix('^') {
+        info!("Pattern has start anchor '^', matching only from the beginning.");
+        return Ok(match_recursive(pat, trimmed_line));
+    }
+
+    // For patterns without a start anchor, we must iterate in a way that is
+    // safe for multi-byte UTF-8 characters.
+    let mut text_slice = trimmed_line;
+    loop {
+        if match_recursive(pattern, text_slice) {
+            return Ok(true); // Match found.
+        }
+        // If the slice is empty, we've checked all possible start positions.
+        if text_slice.is_empty() {
+            break;
+        }
+        // Safely advance the slice by one full character.
+        let char_len = text_slice.chars().next().unwrap().len_utf8();
+        text_slice = &text_slice[char_len..];
+    }
+    
+
+    // If the loop completes without finding a match.
+    info!("No match found in input line.");
+    Ok(false)
+}
 
 /// Recursively searches for a pattern in all files within a given directory.
 #[instrument]
